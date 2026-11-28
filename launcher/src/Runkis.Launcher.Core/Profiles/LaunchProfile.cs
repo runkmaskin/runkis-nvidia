@@ -82,6 +82,12 @@ public sealed class LaunchProfile
     /// </summary>
     public bool CommittedWatch { get; set; }
     /// <summary>
+    /// Experimental, VICTORY_HOT_SITES=2: the title's hottest store sites into its 174 MB graphics heap are rewritten at
+    /// load into stubs that report only the 4 KiB page they change (game image 1.0.2.1 only). Measured at the city
+    /// balcony under play (3 pairs): preparing 30.4 -> 26.4 ms, copies 12.5 -> 9.5 ms, fps about +1 (within noise).
+    /// </summary>
+    public bool HotSites { get; set; }
+    /// <summary>
     /// VICTORY_TITLE_POOL (victory-loader title_pool.rs): the title's Series S pools this many times larger (0: as they are).
     /// Series S above 768 lines (DLAA, 1080 lines) needs 2.
     /// </summary>
