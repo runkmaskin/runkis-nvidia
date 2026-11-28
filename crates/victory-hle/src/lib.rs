@@ -28,6 +28,9 @@ pub use victory_gpu::console;
 #[cfg(windows)]
 pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
+/// The title's hot stores into view memory (`VICTORY_HOT_SITES`).
+#[cfg(windows)]
+pub use victory_gpu::titlewrite::{hot_site_list, hot_sites_placed};
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -62,6 +62,93 @@ thread_local! {
     pub(crate) static ON_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The title's stores that dirty the most view memory, as offsets in the
+/// 1.0.2.1 image (write census, session play, census-play.1: of the 174 MB
+/// graphics heap's 163 blocks a frame, these). Single stores into objects: a
+/// flag (`or byte`), a free list's link, a reference count, a word or two.
+/// Each opened a 64 KiB block for a few bytes, and the block was taken and
+/// sent up whole: 21.8 MB a frame of that heap's copy.
+const HOT_1_0_2_1: &[usize] = &[
+    0x4e9d2ae, // or byte [r9+9eh], 1
+    0x18849c,  // mov [rbx], rdx (a free list's link)
+    0x4e9d821, // or byte [r9+31h], 80h
+    0x4dd1d87, // lock dec dword [rcx+10h]
+    0x5244e6d, // mov [r14], ebp
+    0x4e9b4e2, // mov qword [r14], 0
+    0x4d9f059, // vmovups [rcx+rsi], ymm0
+    0x4ff4b68, // and byte [rax+9ch], 0fbh
+    0x2474afc, // mov [rbx], rdx
+    0x5244f39, // mov [rbx], ebp
+    0x4e4e3d4, // lock inc dword [rbx+10h]
+    0x4fb05b8, // mov [rcx], edx
+    0x4e336b1, // vmovaps [r12], xmm3
+];
+
+/// The first hex digits of the 1.0.2.1 executable's BLAKE3 hash.
+const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
+
+/// The places of the title's code whose stores into guarded view memory
+/// (theirs and those up to [`HOT_REACH`] bytes behind them) are done beside
+/// the guard and told by their 4 KiB parts
+/// (`VICTORY_HOT_SITES`; off unless asked for): `1` for those of the
+/// 1.0.2.1 image ([`HOT_1_0_2_1`], nothing for another), or offsets in the
+/// image, hexadecimal, a comma between. As offsets; the loader looks at them
+/// first (`victory_loader::write_sites`) and gives [`hot_sites_placed`] where
+/// they are then.
+pub fn hot_site_list(build: &str) -> Vec<usize> {
+    let Some(asked) = std::env::var("VICTORY_HOT_SITES").ok().filter(|v| v != "0" && !v.is_empty()) else {
+        return Vec::new();
+    };
+    if asked == "1" {
+        return if build.starts_with(BUILD_1_0_2_1) { HOT_1_0_2_1.to_vec() } else { Vec::new() };
+    }
+    asked.split(',').filter_map(|s| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()
+}
+
+/// The addresses of the instructions [`hot_site_list`] named (where the
+/// loader changed one to look first, the instruction's copy in its code):
+/// a store that faults there is done beside the guard, and told by its
+/// parts. Once, before the title runs.
+pub fn hot_sites_placed(rips: Vec<usize>) {
+    if rips.is_empty() {
+        return;
+    }
+    tracing::info!(sites = rips.len(), "stores done beside the guards and told by their 4 KiB parts (VICTORY_HOT_SITES)");
+    let _ = HOT.set(rips.into_boxed_slice());
+}
+
+static HOT: std::sync::OnceLock<Box<[usize]>> = std::sync::OnceLock::new();
+
+/// Whether [`hot_sites_placed`] named any.
+pub(crate) fn hot_sites_on() -> bool {
+    HOT.get().is_some_and(|hot| !hot.is_empty())
+}
+
+fn hot(rip: usize) -> bool {
+    #[cfg(test)]
+    if HOT_IN_TEST.get() {
+        return true;
+    }
+    HOT.get().is_some_and(|hot| hot.iter().any(|&site| rip.wrapping_sub(site) < HOT_REACH))
+}
+
+/// How far behind a hot site its function's next stores count as hot too.
+/// The title fills an object's fields one store after another: with the
+/// first done beside the guard, the next opened the block instead (census
+/// hot-b2: +0x188504 behind +0x18849c, +0x4e9b4e9 behind +0x4e9b4e2,
+/// +0x4e9d84f behind +0x4e9d821, all within 0x70 bytes).
+const HOT_REACH: usize = 0x80;
+
+#[cfg(test)]
+thread_local! {
+    /// Every store of this thread's is at a hot site.
+    pub(crate) static HOT_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What a store at a hot site counts as of a block's share ([`MOST`]): 16
+/// of them before the block is opened.
+const A_HOT_STORE: u32 = 2;
+
 /// The runtime's own `memcpy`, `memmove` and `memset`.
 static REAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
@@ -198,7 +285,7 @@ fn in_pieces(to: usize, n: usize, same: impl Fn(usize, usize, usize) -> bool, pu
                 offset += len;
                 continue;
             }
-            match crate::watch::put_beside(at / BLOCK, 1, |delta| put(at.wrapping_add(delta), offset, len)) {
+            match crate::watch::put_beside(at / BLOCK, 1, Some((at % BLOCK, len)), |delta| put(at.wrapping_add(delta), offset, len)) {
                 Beside::Done => {
                     add(1);
                     offset += len;
@@ -324,10 +411,11 @@ pub(crate) fn busiest() -> String {
 /// Does the store that faulted at `at`, a byte of a guarded block, beside the
 /// guards; `false` if it is to open the block (and nothing was done).
 pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, at: usize) -> bool {
-    if !stores_on() {
+    let rip = context.Rip as usize;
+    let hot = hot(rip);
+    if !hot && !stores_on() {
         return false;
     }
-    let rip = context.Rip as usize;
     let site = site(rip);
     let counts = site.load(Relaxed);
     let mut code = [0u8; 15];
@@ -365,7 +453,8 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
         return false;
     }
     let mut done = false;
-    let put = crate::watch::put_beside(store.at / BLOCK, A_STORE, |delta| {
+    let weight = if hot { A_HOT_STORE } else { A_STORE };
+    let put = crate::watch::put_beside(store.at / BLOCK, weight, Some((store.at % BLOCK, store.size)), |delta| {
         // SAFETY: the bytes the title is storing to, at our view of them.
         done = unsafe { store.run(context, store.at.wrapping_add(delta)) };
     });

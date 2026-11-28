@@ -328,6 +328,18 @@ pub fn run(
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
+        // VICTORY_HOT_SITES (off without it): the title's stores that dirty the most view memory
+        // look first, and what they write beside the guards is told by its 4 KiB parts.
+        let hot = victory_hle::hot_site_list(&original_hash.to_hex());
+        if !hot.is_empty() {
+            let list: String = hot.iter().map(|offset| format!("{image_name} {offset:x}\n")).collect();
+            let mut placed = Vec::new();
+            // SAFETY: the image stays mapped, and nothing of it has run yet.
+            unsafe { victory_loader::write_sites::apply_placed(&image_name, image.base(), size, &list, &mut placed) };
+            let mut rips: Vec<usize> = hot.iter().map(|offset| image.base() + offset).collect();
+            rips.extend(placed.iter().map(|&(_, write)| write));
+            victory_hle::hot_sites_placed(rips);
+        }
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
         // VICTORY_FENCE_SLEEP=1 (off without it): the title's end-of-frame fence wait blocks

@@ -713,7 +713,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            let written = guard_parts(first * PAGE, last * PAGE);
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1020,6 +1020,97 @@ static PROTECTED: Bits = Bits::new();
 /// the block is told as written then anyway.
 static BESIDE: Bits = Bits::new();
 
+/// Whether what is put in beside a guard is told by its 4 KiB parts
+/// ([`put_beside`] with a span), so that the refreshes take those parts and
+/// not the block (`VICTORY_HOT_SITES`, `crate::titlewrite::hot_sites`; off
+/// unless asked for: the block, as before).
+pub(crate) fn exact_beside() -> bool {
+    #[cfg(test)]
+    if EXACT_IN_TEST.get() {
+        return true;
+    }
+    crate::titlewrite::hot_sites_on()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`exact_beside`], for this thread's puts and askings.
+    pub(crate) static EXACT_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The parts ([`KERNEL_PAGE`]) of blocks with bytes put in beside their
+/// guards since an asking last took them ([`BESIDE`]), by a hash of the
+/// block: the block's number plus one (the high 48 bits) and a bit for each
+/// part (the low 16). A block another holds the place of has its bit in
+/// [`BESIDE_WHOLE`] instead, and is told whole.
+///
+/// The parts are noted before the block's `BESIDE` bit is set, and taken
+/// after an asking took that bit: an asking finds every part put in before
+/// the bit it took, and perhaps some of the next put's, whose bit it then
+/// finds with no parts beside it (told whole: [`beside_parts`]).
+static BESIDE_PARTS: [std::sync::atomic::AtomicU64; 1 << 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 1 << 13];
+
+/// Blocks put into beside their guards whose parts are not known.
+static BESIDE_WHOLE: Bits = Bits::new();
+
+fn beside_slot(block: usize) -> &'static std::sync::atomic::AtomicU64 {
+    &BESIDE_PARTS[(block as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize >> 51 & (BESIDE_PARTS.len() - 1)]
+}
+
+/// Parts `parts` of `block` were put in beside its guard (`WHOLE`: not known).
+fn note_beside_parts(block: usize, parts: u16) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let tag = (block as u64 + 1) << 16;
+    if parts == WHOLE || tag >> 16 != block as u64 + 1 {
+        BESIDE_WHOLE.set(block);
+        return;
+    }
+    let slot = beside_slot(block);
+    let mut was = slot.load(SeqCst);
+    loop {
+        if was != 0 && was >> 16 != tag >> 16 {
+            // Another block's place.
+            BESIDE_WHOLE.set(block);
+            return;
+        }
+        match slot.compare_exchange_weak(was, tag | was & 0xffff | u64::from(parts), SeqCst, SeqCst) {
+            Ok(_) => return,
+            Err(now) => was = now,
+        }
+    }
+}
+
+/// The parts of `block` put in beside its guard since it was last asked
+/// about, its [`BESIDE`] bit taken; taken too. `WHOLE` where they are not
+/// known (or none were noted: bytes put in without a span, or after the
+/// parts were taken).
+fn beside_parts(block: usize) -> u16 {
+    use std::sync::atomic::Ordering::SeqCst;
+    let whole = BESIDE_WHOLE.take(block);
+    let slot = beside_slot(block);
+    let mut parts = 0u16;
+    let mut was = slot.load(SeqCst);
+    while was != 0 && was >> 16 == block as u64 + 1 {
+        match slot.compare_exchange_weak(was, 0, SeqCst, SeqCst) {
+            Ok(_) => {
+                parts = was as u16;
+                break;
+            }
+            Err(now) => was = now,
+        }
+    }
+    if whole || parts == 0 { WHOLE } else { parts }
+}
+
+/// The parts of a block `[offset, offset + len)` of it lies in.
+fn parts_of_span(offset: usize, len: usize) -> u16 {
+    if len == 0 || offset >= BLOCK {
+        return WHOLE;
+    }
+    let (first, last) = (offset / KERNEL_PAGE, ((offset + len).min(BLOCK) - 1) / KERNEL_PAGE);
+    (first..=last).fold(0u16, |m, k| m | 1 << k)
+}
+
 /// The blocks a write fault is opening, or has opened, without the guards'
 /// lock ([`open_unlocked`]), until the next holder of the lock has brought
 /// the guards' notes of them up to date ([`settle`]); the fault that sets a
@@ -1254,8 +1345,11 @@ pub(crate) fn guards_any(at: usize, len: usize) -> bool {
 
 /// The title's bytes for a guarded block, put in by `put` at our own view of
 /// the same page: it is given what to add to an address of the block (as by
-/// `wrapping_add`). `weight`: how much of the block's share it is.
-pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> Beside {
+/// `wrapping_add`). `weight`: how much of the block's share it is. `span`:
+/// the bytes it puts in, as an offset in the block and a length, where they
+/// are known; with [`exact_beside`] the askings tell their 4 KiB parts as
+/// written, not the block.
+pub(crate) fn put_beside(block: usize, weight: u32, span: Option<(usize, usize)>, put: impl FnOnce(usize)) -> Beside {
     use std::sync::atomic::Ordering::Relaxed;
     // (Being opened by a fault that took no lock: guarded no more.)
     if !light() || !view_guard() || !PROTECTED.any(block, block + 1) || OPENING.any(block, block + 1) {
@@ -1275,6 +1369,14 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     };
     put(page.wrapping_sub(block * BLOCK));
     count.fetch_add(weight, Relaxed);
+    // The parts, at every view (at the same offset: views are of whole
+    // blocks), after the bytes and before the bits.
+    if exact_beside() {
+        let parts = span.map_or(WHOLE, |(offset, len)| parts_of_span(offset, len));
+        for view in shown.iter().filter(|&&view| view != 0) {
+            note_beside_parts(view / BLOCK, parts);
+        }
+    }
     for view in shown.iter().filter(|&&view| view != 0) {
         BESIDE.set(view / BLOCK);
     }
@@ -1966,7 +2068,15 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
+#[cfg(test)]
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    guard_parts(start, end).map(|blocks| blocks.into_iter().map(|b| b.0).collect())
+}
+
+/// [`guard`], with the parts of each block written: all of them, but for a
+/// block that stayed guarded and clean and had only bytes put in beside its
+/// guard, whose parts are known ([`exact_beside`]).
+fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -2032,7 +2142,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
-    for &block in &written {
+    let mut parts = vec![WHOLE; written.len()];
+    for (k, &block) in written.iter().enumerate() {
         if let Some((from, to)) = run
             && to != block
         {
@@ -2053,9 +2164,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             continue;
         }
         // Told as written by this, and read by the caller after.
-        if BESIDE.take(block) {
+        let beside = BESIDE.take(block);
+        if beside {
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
+        // (Taken whatever comes of them: none are left for a later asking.)
+        let put_parts = if beside { beside_parts(block) } else { WHOLE };
         if g.protected.contains(block) {
             // Read-only by way of another view of its page, or not clean
             // because one could not be made so. (Or clean, and bytes were put
@@ -2064,6 +2178,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 protect(&mut g, from, to);
             }
             if g.clean.contains(block) {
+                // Nothing but what was put in beside the guard: its parts.
+                parts[k] = put_parts;
                 continue;
             }
             if cover(&mut g, block, block + 1) {
@@ -2081,7 +2197,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
-    Some(written)
+    Some(written.into_iter().zip(parts).collect())
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -3290,7 +3406,7 @@ mod parts_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -4386,7 +4502,7 @@ mod tests {
         let began = std::time::Instant::now();
         let put = |byte: u8| loop {
             // SAFETY: a byte of the section's only page.
-            let done = put_beside(one / BLOCK, 1, |delta| unsafe { ((one + 100).wrapping_add(delta) as *mut u8).write(byte) });
+            let done = put_beside(one / BLOCK, 1, Some((100, 1)), |delta| unsafe { ((one + 100).wrapping_add(delta) as *mut u8).write(byte) });
             // (Other tests hold changes of mapping: for a while, not for ever.)
             if done != Beside::Cannot {
                 return done;
@@ -4415,10 +4531,119 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         // SAFETY: a view, opened by the handler.
         unsafe { ((one + 8) as *mut u8).write(1) };
-        assert_eq!(put_beside(one / BLOCK, 1, |_| panic!("it is not guarded")), Beside::Cannot);
+        assert_eq!(put_beside(one / BLOCK, 1, None, |_| panic!("it is not guarded")), Beside::Cannot);
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
+        crate::title_memory_section_gone(section);
+    }
+
+    /// With `VICTORY_HOT_SITES` what is put in beside a guard is told by its
+    /// 4 KiB parts, at every view; a put whose bytes are not known, the whole
+    /// block. The journal keeps the parts, for the refreshes to take.
+    #[test]
+    fn what_is_put_in_beside_a_guard_is_told_by_its_parts() {
+        let _one = crate::watch::tests::one();
+        EXACT_IN_TEST.set(true);
+        let (section, one, two) = two_views(BLOCK);
+        crate::title_memory_section(section, BLOCK as u64, true);
+        let page = |view: usize| view / PAGE;
+        for view in [one, two] {
+            assert_eq!(guard_parts(view, view + BLOCK), Some(vec![(page(view), WHOLE)]));
+        }
+        let began = std::time::Instant::now();
+        let put = |at: usize, len: Option<usize>| loop {
+            put_count(one / BLOCK).store(0, std::sync::atomic::Ordering::Relaxed);
+            let span = len.map(|len| (at, len));
+            // SAFETY: bytes of the section's only page.
+            let done = put_beside(one / BLOCK, 1, span, |delta| unsafe {
+                std::ptr::write_bytes((one + at).wrapping_add(delta) as *mut u8, 0x5a, len.unwrap_or(1));
+            });
+            if done != Beside::Cannot {
+                assert_eq!(done, Beside::Done);
+                return;
+            }
+            assert!(began.elapsed().as_secs() < 10, "the block could not be put into for 10 s");
+            std::thread::yield_now();
+        };
+        put(100, Some(1));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(page(two), 1)]));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(page(one), 1)]));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(Vec::new()));
+        // Across a part's end, and two puts before an asking.
+        put(8190, Some(4));
+        put(BLOCK - 8, Some(8));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(page(one), 0b110 | 1 << 15)]));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(page(two), 0b110 | 1 << 15)]));
+        assert!(!writable(one) && !writable(two));
+        // Not known: the block.
+        put(300, Some(4));
+        put(40_000, None);
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(page(one), WHOLE)]));
+        assert_eq!(guard_parts(two, two + BLOCK), Some(vec![(page(two), WHOLE)]));
+        // The journal: what `writes` noted, by its parts.
+        let (taken, _) = writes(one, one + BLOCK, true).expect("a view");
+        put(20_000, Some(2));
+        let (_, written) = writes(one, one + BLOCK, true).expect("a view");
+        assert_eq!(written.len(), 1);
+        assert_eq!(parts_written(&[(page(one), taken)]), vec![1 << (20_000 / KERNEL_PAGE)]);
+        // Without the switch, the block.
+        EXACT_IN_TEST.set(false);
+        put(100, Some(1));
+        assert_eq!(guard_parts(one, one + BLOCK), Some(vec![(page(one), WHOLE)]));
+        drop_views(section, &[one, two], BLOCK);
+        crate::title_memory_section_gone(section);
+    }
+
+    /// A store of the title's at a hot site that faults on a guard is done
+    /// beside it: the bytes are there at every view, the block stays
+    /// read-only, and the next asking tells the store's part. One that would
+    /// leave the memory as it is, is left out.
+    #[test]
+    fn a_hot_store_is_told_by_its_part() {
+        let _one = crate::watch::tests::one();
+        install();
+        EXACT_IN_TEST.set(true);
+        crate::titlewrite::HOT_IN_TEST.set(true);
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        crate::title_memory_section(section, SIZE as u64, true);
+        let pages = |view: usize| vec![(view / PAGE, WHOLE), (view / PAGE + 1, WHOLE)];
+        assert_eq!(guard_parts(one, one + SIZE), Some(pages(one)));
+        assert_eq!(guard_parts(two, two + SIZE), Some(pages(two)));
+        let quiet = || {
+            let began = std::time::Instant::now();
+            while title_memory_reading_now().is_none() {
+                assert!(began.elapsed().as_secs() < 10, "mapping changed for 10 s on end");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let mut beside = 0;
+        for round in 1..50u64 {
+            quiet();
+            put_count(one / BLOCK + 1).store(0, std::sync::atomic::Ordering::Relaxed);
+            let at = BLOCK + 3 * KERNEL_PAGE + 8 * round as usize;
+            // SAFETY: a word of the view, a store the handler does beside the guard.
+            unsafe { ((one + at) as *mut u64).write_volatile(round) };
+            // SAFETY: the other view's, read.
+            assert_eq!(unsafe { ((two + at) as *const u64).read_volatile() }, round);
+            let kept = !writable(one + BLOCK) && !writable(two + BLOCK);
+            beside += usize::from(kept);
+            let part = if kept { 1 << 3 } else { WHOLE };
+            assert_eq!(guard_parts(two, two + SIZE), Some(vec![(two / PAGE + 1, part)]), "round {round}");
+            assert_eq!(guard_parts(one, one + SIZE), Some(vec![(one / PAGE + 1, part)]), "round {round}");
+            // The same again: nothing to tell.
+            if kept {
+                quiet();
+                // SAFETY: as above.
+                unsafe { ((one + at) as *mut u64).write_volatile(round) };
+                assert_eq!(guard_parts(one, one + SIZE), Some(Vec::new()), "round {round}");
+            }
+        }
+        assert!(beside > 10, "the guard stayed {beside} times: {:?}", crate::titlewrite::DONE);
+        crate::titlewrite::HOT_IN_TEST.set(false);
+        EXACT_IN_TEST.set(false);
+        drop_views(section, &[one, two], SIZE);
         crate::title_memory_section_gone(section);
     }
 
@@ -5088,7 +5313,7 @@ mod many_askers_tests {
                             // (Waited for: other tests hold changes of mapping.)
                             // (Some as a copy of the title's, or a store of it, does.)
                             if next(3) == 0
-                                && super::put_beside(word / PAGE, 1, |delta| unsafe {
+                                && super::put_beside(word / PAGE, 1, None, |delta| unsafe {
                                     (word.wrapping_add(delta) as *mut u64).write_volatile(3);
                                 }) == super::Beside::Done
                             {

@@ -78,22 +78,24 @@ fn address(code: &[u8], modrm: u8, b: bool) -> Option<usize> {
 }
 
 /// The end of a stub that has nothing in rcx if the write is left out, and the title's rcx on the
-/// stack: the write (`code[..len]`, at `at`) or not, and back. `wide`: all of rcx counts.
-fn write_or_not(out: &mut Vec<u8>, stub: usize, code: &[u8], at: usize, len: usize, wide: bool) -> Option<()> {
+/// stack: the write (`code[..len]`, at `at`) or not, and back. `wide`: all of rcx counts. Where in
+/// the stub the write is.
+fn write_or_not(out: &mut Vec<u8>, stub: usize, code: &[u8], at: usize, len: usize, wide: bool) -> Option<usize> {
     if !wide {
         out.push(0x67);
     }
     out.extend([0xe3, u8::try_from(1 + len + 5).ok()?]); // jrcxz (jecxz) past the write
     out.push(0x59); // pop rcx
+    let write = out.len();
     out.extend(&code[..len]);
     out.extend(crate::console_insn::jump(stub + out.len(), at + len)?);
     out.push(0x59);
     out.extend(crate::console_insn::jump(stub + out.len(), at + len)?);
-    Some(())
+    Some(write)
 }
 
 /// [`stub`] for a vector register's store. No flag is touched.
-fn vector_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
+fn vector_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>, usize)> {
     let (reg_high, xb, third, op_at) = match *code.first()? {
         0xc5 => {
             let b = *code.get(1)?;
@@ -136,12 +138,12 @@ fn vector_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> 
     if long == 0 {
         out.extend([0x0f, 0xb7, 0xc9]); // movzx ecx, cx
     }
-    write_or_not(&mut out, stub, code, at, len, false)?;
-    Some((len, out))
+    let write = write_or_not(&mut out, stub, code, at, len, false)?;
+    Some((len, out, write))
 }
 
 /// [`stub`] for a `mov` of a register or a constant, 4 or 8 bytes. No flag is touched.
-fn move_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
+fn move_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>, usize)> {
     let mut at_op = 0;
     let mut rex = 0x40;
     if code.first()? & 0xf0 == 0x40 {
@@ -177,17 +179,18 @@ fn move_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
         // lea rcx, [rcx+reg+1]
         None => out.extend([w | (reg & 8) >> 2, 0x8d, 0x4c, (reg & 7) << 3 | 1, 1]),
     }
-    write_or_not(&mut out, stub, code, at, len, wide)?;
-    Some((len, out))
+    let write = write_or_not(&mut out, stub, code, at, len, wide)?;
+    Some((len, out, write))
 }
 
-/// The code at `stub` for the instruction at `at` (`code` from there).
-fn stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
+/// The code at `stub` for the instruction at `at` (`code` from there): the instruction's length,
+/// the code, and where in it the instruction's copy is (the write, if one is made).
+fn stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>, usize)> {
     vector_stub(code, at, stub).or_else(|| move_stub(code, at, stub)).or_else(|| or_stub(code, at, stub))
 }
 
 /// [`stub`] for the `or` of a byte with a constant.
-fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
+fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>, usize)> {
     let (len, rex, modrm, rest, constant) = or_byte(code)?;
     if len < 5 {
         return None;
@@ -211,11 +214,12 @@ fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
     let mut write = vec![0x59, 0x58]; // pop rcx, pop rax
     write.extend(&code[..len]);
     out.extend([0x67, 0xe3, u8::try_from(write.len() + 5).ok()?]); // jecxz past it
+    let at_write = out.len() + 2;
     out.extend(write);
     back(&mut out)?;
     out.extend([0x59, 0x58]);
     back(&mut out)?;
-    Some((len, out))
+    Some((len, out, at_write))
 }
 
 /// Changes the places of `list` that are in the image called `name`, mapped at `base` with `size`
@@ -224,6 +228,16 @@ fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
 /// # Safety
 /// The image stays mapped, and no thread runs its code yet.
 pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
+    // SAFETY: by the caller.
+    unsafe { apply_placed(name, base, size, list, &mut Vec::new()) }
+}
+
+/// [`apply`], noting for each place changed where it was and where the write is now (in our
+/// code, made only if it changes the memory): `(place, write)`.
+///
+/// # Safety
+/// As [`apply`].
+pub unsafe fn apply_placed(name: &str, base: usize, size: usize, list: &str, placed: &mut Vec<(usize, usize)>) -> usize {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -251,7 +265,7 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         // SAFETY: sixteen bytes inside the image; what is not mapped in it is not named.
         let code: [u8; 16] = unsafe { std::ptr::read_unaligned(at as *const _) };
         let to = *place + *used;
-        let Some((len, body)) = stub(&code, at, to) else {
+        let Some((len, body, write)) = stub(&code, at, to) else {
             tracing::warn!(image, offset = format_args!("{offset:#x}"), "not a write of the kind that can be looked at first");
             continue;
         };
@@ -275,6 +289,7 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
             FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
         }
         *used += body.len().next_multiple_of(16);
+        placed.push((at, to + write));
         done += 1;
     }
     done
@@ -450,6 +465,36 @@ mod tests {
                     assert_eq!(source[0], source[1], "{store:x?}: registers and flags, nothing written");
                     VirtualProtect(data.cast(), 4096, PAGE_READWRITE, &mut old);
                 }
+            }
+        }
+    }
+
+    /// Where a changed place's write is now: a copy of the instruction, in our code.
+    #[test]
+    fn the_write_of_a_changed_place_is_found() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        let stores: &[&[u8]] = &[
+            &[0x41, 0x80, 0x49, 0x31, 0x80],                   // or byte [r9+31h], 80h
+            &[0x49, 0xc7, 0x41, 0x40, 0x78, 0x56, 0x34, 0x92], // mov qword [r9+40h], constant
+            &[0xc4, 0xc1, 0x7c, 0x11, 0x41, 0x40],             // vmovups [r9+40h], ymm0
+        ];
+        for &store in stores {
+            if store[0] == 0xc4 && !std::is_x86_feature_detected!("avx2") {
+                continue;
+            }
+            let mut code = vec![0x49, 0x89, 0xc9];
+            code.extend(store);
+            code.push(0xc3);
+            // SAFETY: fresh memory for code, changed before anything runs it (nothing does).
+            unsafe {
+                let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len());
+                let mut placed = Vec::new();
+                assert_eq!(apply_placed("t.dll", place, 0x10000, "t.dll 3", &mut placed), 1);
+                assert_eq!(placed.len(), 1);
+                assert_eq!(placed[0].0, place + 3);
+                let write = std::slice::from_raw_parts(placed[0].1 as *const u8, store.len());
+                assert_eq!(write, store, "{store:x?}");
             }
         }
     }

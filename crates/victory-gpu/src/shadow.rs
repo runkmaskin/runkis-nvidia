@@ -5331,6 +5331,66 @@ mod land_tests {
         (*seed >> 8) as usize
     }
 
+    /// Stores put in beside the guards of view memory, told by their 4 KiB
+    /// parts (`VICTORY_HOT_SITES`): a refresh takes those parts alone, and
+    /// what goes to the card is the title's bytes, as a refresh of the whole
+    /// blocks would have it.
+    #[test]
+    fn bytes_put_in_beside_the_guards_reach_the_card_by_their_parts() {
+        use crate::watch::PAGE;
+        let _one = crate::watch::tests::one();
+        const LEN: usize = 8 * PAGE;
+        let title = memory(LEN, true);
+        let Some(shadow) = copy_of(title, LEN) else {
+            return; // no host GPU
+        };
+        crate::watch::EXACT_IN_TEST.set(true);
+        // SAFETY: the view and the copy's CPU side.
+        let bytes = |at: usize| unsafe { std::slice::from_raw_parts(at as *const u8, LEN) };
+        let mut seed = 0x5eed_1234_u64;
+        // SAFETY: the view, not guarded yet.
+        unsafe { std::slice::from_raw_parts_mut(title as *mut u8, LEN) }.iter_mut().for_each(|b| *b = random(&mut seed) as u8);
+        assert_eq!(shadow.update(title, LEN), LEN, "taken whole the first time");
+        assert!(bytes(title) == bytes(shadow.data as usize));
+        let card = shadow.card.as_ref().expect("made with one");
+        let began = std::time::Instant::now();
+        for round in 0..30 {
+            card.dirty.lock().unwrap().clear();
+            let mut parts = std::collections::BTreeSet::new();
+            for _ in 0..1 + round % 5 {
+                let n = [1, 2, 4, 8, 16, 32][random(&mut seed) % 6];
+                let at = (random(&mut seed) % (LEN - n)) / n * n;
+                let value = random(&mut seed) as u8 | 1;
+                loop {
+                    // SAFETY: bytes of the view, at our own address of its pages.
+                    let done = crate::watch::put_beside((title + at) / PAGE, 1, Some(((title + at) % PAGE, n)), |delta| unsafe {
+                        std::ptr::write_bytes((title + at).wrapping_add(delta) as *mut u8, value, n);
+                    });
+                    match done {
+                        crate::watch::Beside::Done => break,
+                        crate::watch::Beside::Full => panic!("a block's share, in round {round}"),
+                        crate::watch::Beside::Cannot => {
+                            assert!(began.elapsed().as_secs() < 30, "the view could not be put into");
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+                parts.insert(at / 4096);
+                parts.insert((at + n - 1) / 4096);
+            }
+            let copied = shadow.update(title, LEN);
+            assert!(bytes(title) == bytes(shadow.data as usize), "round {round}: the copy");
+            assert_eq!(copied, parts.len() * 4096, "round {round}: the parts written, {parts:?}");
+            // What goes up lies in the parts written.
+            let dirty = card.dirty.lock().unwrap().clone();
+            assert!(!dirty.is_empty(), "round {round}");
+            for &(from, to) in &dirty {
+                assert!((from / 4096..to.div_ceil(4096)).all(|p| parts.contains(&p)), "round {round}: {from:#x}..{to:#x} of {parts:?}");
+            }
+        }
+        crate::watch::EXACT_IN_TEST.set(false);
+    }
+
     /// [`Shadow::land_card`] leaves title memory and the CPU's side as
     /// [`Shadow::card_merge_relay`] does, with title bytes that went up
     /// behind the fetch, or have not gone up, left out.
