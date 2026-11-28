@@ -1001,6 +1001,12 @@ static PUBLISHED: Bits = Bits::new();
 /// no view.
 static PROTECTED: Bits = Bits::new();
 
+/// Where [PROTECTED]'s pointers are: one per 4 GiB, null or to a bit per 64 KiB block
+/// (crate::titlewrite::trampoline reads them in its own code).
+pub(crate) fn protected_pointers() -> usize {
+    PROTECTED.0.as_ptr() as usize
+}
+
 /// The blocks the title's bytes were put in beside their guards
 /// ([`put_beside`]) and that no asking has told as written since. Such a
 /// block is as it was else: read-only, clean, and an asking that finds its
@@ -2076,7 +2082,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// [`guard`], with the parts of each block written: all of them, but for a
 /// block that stayed guarded and clean and had only bytes put in beside its
 /// guard, whose parts are known ([`exact_beside`]).
-fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
+pub(crate) fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -4154,7 +4160,7 @@ pub(crate) mod tests {
     /// A pagefile section mapped twice: two views of the same physical
     /// pages, the second left for the test; the section handle, the two
     /// addresses.
-    fn two_views(bytes: usize) -> (usize, usize, usize) {
+    pub(crate) fn two_views(bytes: usize) -> (usize, usize, usize) {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile,
@@ -4183,7 +4189,7 @@ pub(crate) mod tests {
 
     /// The section of [`two_views`] is closed and its views unmapped; the
     /// guard is told they are gone first.
-    fn drop_views(section: usize, views: &[usize], bytes: usize) {
+    pub(crate) fn drop_views(section: usize, views: &[usize], bytes: usize) {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
         for &view in views {

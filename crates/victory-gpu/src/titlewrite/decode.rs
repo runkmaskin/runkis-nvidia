@@ -42,6 +42,13 @@ pub(super) struct Store {
     pub(super) len: usize,
     op: Op,
     locked: bool,
+    /// Where its ModRM byte is, where the bytes that name the address end, the prefix's bits
+    /// for the index and the base, and whether the address is the instruction pointer's or the
+    /// stack's (for super::trampoline).
+    pub(super) modrm_at: usize,
+    pub(super) address_end: usize,
+    pub(super) xb: u8,
+    pub(super) near_ip_or_stack: bool,
 }
 
 fn general(c: &CONTEXT, number: usize) -> u64 {
@@ -139,10 +146,10 @@ fn upper(c: &CONTEXT, reg: usize) -> Option<[u8; 16]> {
 
 /// The store at the start of `code`, which the registers are those of.
 pub(super) fn store(code: &[u8], c: &CONTEXT) -> Option<Store> {
-    let mut at = 0;
-    let mut next = || {
-        let byte = code.get(at).copied();
-        at += 1;
+    let taken = std::cell::Cell::new(0usize);
+    let next = || {
+        let byte = code.get(taken.get()).copied();
+        taken.set(taken.get() + 1);
         byte
     };
     let (mut locked, mut narrow, mut repeat, mut long) = (false, false, 0u8, false);
@@ -203,6 +210,7 @@ pub(super) fn store(code: &[u8], c: &CONTEXT) -> Option<Store> {
     }
     let wide = rex & 8 != 0;
     let modrm = next()?;
+    let modrm_at = taken.get() - 1;
     let (mode, reg, rm) = (modrm >> 6, (modrm >> 3 & 7) as usize | (rex as usize & 4) << 1, modrm & 7);
     if mode == 3 {
         return None;
@@ -235,6 +243,8 @@ pub(super) fn store(code: &[u8], c: &CONTEXT) -> Option<Store> {
         _ => 0,
     };
     address = address.wrapping_add(displacement as u64);
+    let address_end = taken.get();
+    let near_ip_or_stack = on_rip || base == Some(4);
 
     let words = if wide {
         8
@@ -300,7 +310,7 @@ pub(super) fn store(code: &[u8], c: &CONTEXT) -> Option<Store> {
             return None;
         }
         let size = if byte & 1 == 0 { 1 } else { words };
-        let mut constant = |bytes: usize| -> Option<u64> {
+        let constant = |bytes: usize| -> Option<u64> {
             Some(match bytes {
                 1 => next()? as i8 as i64 as u64,
                 2 => i64::from(i16::from_le_bytes([next()?, next()?])) as u64,
@@ -327,6 +337,7 @@ pub(super) fn store(code: &[u8], c: &CONTEXT) -> Option<Store> {
             _ => return None,
         }
     };
+    let at = taken.get();
     if locked && matches!(op, Op::Put(_)) {
         return None;
     }
@@ -335,7 +346,7 @@ pub(super) fn store(code: &[u8], c: &CONTEXT) -> Option<Store> {
     if on_rip {
         address = address.wrapping_add(c.Rip).wrapping_add(at as u64);
     }
-    Some(Store { at: address as usize, size, len: at, op, locked })
+    Some(Store { at: address as usize, size, len: at, op, locked, modrm_at, address_end, xb: rex & 3, near_ip_or_stack })
 }
 
 const CF: u32 = 1;

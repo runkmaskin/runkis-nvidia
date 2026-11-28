@@ -1246,6 +1246,12 @@ pub(crate) fn log(frames: f64) {
          the busiest stores (left out/changed): {}",
         crate::titlewrite::busiest()
     );
+    let [slow, beside, fell] =
+        [0, 1, 2].map(|n| crate::titlewrite::trampoline::CALLS[n].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "hot stores that looked at the guards themselves, per frame (VICTORY_HOT_SITES=2): {slow:.0} into guarded blocks, \
+         {beside:.0} done beside the guard, {fell:.0} left to a fault"
+    );
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and
     // recording thread did.

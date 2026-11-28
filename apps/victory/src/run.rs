@@ -332,8 +332,15 @@ pub fn run(
         // look first, and what they write beside the guards is told by its 4 KiB parts.
         let hot = victory_hle::hot_site_list(&original_hash.to_hex());
         if !hot.is_empty() {
+            // VICTORY_HOT_SITES=2: some of them moved into code that looks at the guard itself.
+            let moved = if victory_hle::hot_trampolines::asked() {
+                // SAFETY: as below.
+                unsafe { victory_hle::hot_trampolines::apply(image.base(), size, &original_hash.to_hex()) }
+            } else {
+                Vec::new()
+            };
             let list: String = hot.iter().map(|offset| format!("{image_name} {offset:x}\n")).collect();
-            let mut placed = Vec::new();
+            let mut placed: Vec<(usize, usize)> = moved.iter().map(|&at| (0, at)).collect();
             // SAFETY: the image stays mapped, and nothing of it has run yet.
             unsafe { victory_loader::write_sites::apply_placed(&image_name, image.base(), size, &list, &mut placed) };
             let mut rips: Vec<usize> = hot.iter().map(|offset| image.base() + offset).collect();

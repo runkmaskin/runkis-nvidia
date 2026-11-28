@@ -25,6 +25,7 @@
 //!   block would fault at every store.
 
 mod decode;
+pub mod trampoline;
 
 use crate::watch::Beside;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -90,8 +91,9 @@ const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 /// The places of the title's code whose stores into guarded view memory
 /// (theirs and those up to [`HOT_REACH`] bytes behind them) are done beside
 /// the guard and told by their 4 KiB parts
-/// (`VICTORY_HOT_SITES`; off unless asked for): `1` for those of the
-/// 1.0.2.1 image ([`HOT_1_0_2_1`], nothing for another), or offsets in the
+/// (`VICTORY_HOT_SITES`; off unless asked for): `1` (`2`: and some moved so
+/// that they look at the guard themselves, with no fault: [`trampoline`])
+/// for those of the 1.0.2.1 image ([`HOT_1_0_2_1`], nothing for another), or offsets in the
 /// image, hexadecimal, a comma between. As offsets; the loader looks at them
 /// first (`victory_loader::write_sites`) and gives [`hot_sites_placed`] where
 /// they are then.
@@ -99,7 +101,7 @@ pub fn hot_site_list(build: &str) -> Vec<usize> {
     let Some(asked) = std::env::var("VICTORY_HOT_SITES").ok().filter(|v| v != "0" && !v.is_empty()) else {
         return Vec::new();
     };
-    if asked == "1" {
+    if asked == "1" || asked == "2" {
         return if build.starts_with(BUILD_1_0_2_1) { HOT_1_0_2_1.to_vec() } else { Vec::new() };
     }
     asked.split(',').filter_map(|s| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()
